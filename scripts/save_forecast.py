@@ -26,12 +26,13 @@ def main() -> int:
     manual = rb.load_manual_capacity(db)
     cal = rb.load_calendar(db)
     obs = rb.load_error_obs(db)
+    catg = rb.load_category_trend(db)
     terms = sorted(E[(E.src == "live") & (E.enrolled > 0)].term_srcdb.unique(), key=int)
     wrote = 0
     for t in terms:
         if dash.estimate_classes_begin_from_srcdb(t) is None:
             continue
-        tbl, meta = rb.build_projection(E, t, dash.estimate_classes_begin_from_srcdb, manual, cal, obs=obs)
+        tbl, meta = rb.build_projection(E, t, dash.estimate_classes_begin_from_srcdb, manual, cal, obs=obs, catg=catg)
         if tbl.empty or meta["d_now"] >= 0:      # only terms that have not started
             continue
         out = ROOT / "forecasts" / t / f"{meta['as_of']}.csv"

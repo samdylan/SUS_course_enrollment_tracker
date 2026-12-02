@@ -68,11 +68,19 @@ SMALL_COURSE_CAP = 30
 SNAPSHOT_HOUR_PT = 9          # nightly Action runs 17:00 UTC
 SETTLE_DAYS = 3               # days after the last relevant wave before a read is "firm"
 PT = "America/Los_Angeles"
-METHOD_VERSION = "2026-11-27 waves-v1+confidence3"
+METHOD_VERSION = "2026-12-02 waves-v1+confidence4"
 CONF_THRESHOLDS = (0.10, 0.25)  # 80th-percentile error: <=10% High, <=25% Medium, else Low
 CAL_MIN_OBS = 20                # a calibration group needs this many past forecasts...
 CAL_MIN_SERIES = 3              # ...covering at least this many course-terms
 CAL_MIN_TERMS = 2               # ...from at least this many terms
+CAT_WINDOW = 7                  # category trend: growth over the last 7 days...
+CAT_FLAT = 0.02                 # ...below 2% counts as flat
+CAT_JUMP = 0.05                 # a day with >5% category growth is treated as a wave landing
+CAT_MIN_DAYS = 2                # days needed after a jump before the trend is read
+CAT_IN_CONFIDENCE = False       # use the category trend in the confidence lookup? Off: in the
+                                # 2026-12 leave-one-term-out test it made calibration slightly worse
+                                # (range caught 78% vs 80%). Re-test after more terms.
+CAT_NAMES = {"CFSI": "SIA", "CSSS": "Seeking Solutions", "CSDP": "DPO Advanced", "CFSS": "Social Science"}
 STATUS_ORDER = {"Full now": 0, "Likely to fill": 1, "On track": 2, "Likely slack": 3,
                 "No basis": 4, "No registrations yet": 5}
 # Coloured for seat efficiency, the program's goal: full is good, slack is the problem.
@@ -271,6 +279,62 @@ def days_bucket(d: int) -> str:
     return "1-15 days"
 
 
+def load_category_trend(db_path: Path):
+    """Daily CoreEd category enrolment (lecture sections, SUS excluded) by term, category,
+    modality and date, plus which category each SUS course counts toward."""
+    try:
+        with sqlite3.connect(db_path) as c:
+            D = pd.read_sql_query(
+                "SELECT snapshot_date, term_srcdb, subject, course_number, section, coreed_cat4, "
+                "is_lab, schedule_type, enrolled FROM coreed_daily_sections", c)
+    except Exception:
+        return None
+    if D.empty:
+        return None
+    n = pd.to_numeric(D.section, errors="coerce")
+    st_ = D.schedule_type.fillna("")
+    D = D[~(st_.isin(LAB_TYPES) | (st_.eq("") & n.between(10, 399)) | (D.is_lab == 1))].copy()
+    D["mode"] = D.section.apply(_mode)
+    D["code"] = D.subject.astype(str).str.strip() + " " + D.course_number.astype(str).str.strip()
+    D["date"] = pd.to_datetime(D.snapshot_date).dt.normalize()
+    D["term_srcdb"] = D.term_srcdb.astype(str)
+    is_sus = D.subject.astype(str).str.strip() == "SUS"
+    catmap = (D[is_sus].sort_values("term_srcdb").drop_duplicates("code", keep="last")
+              .set_index("code").coreed_cat4.to_dict())
+    S = D[~is_sus].groupby(["term_srcdb", "coreed_cat4", "mode", "date"]).enrolled.sum()
+    return S, catmap
+
+
+def category_trend(catg, term, code, mode, date):
+    """Recent growth of the course's CoreEd category (same modality, SUS excluded), as a weekly
+    rate. The window is the last CAT_WINDOW days, but starts after the most recent wave-sized
+    jump (a day with more than CAT_JUMP growth), so a registration wave that just landed does
+    not read as ongoing growth. Returns (weekly growth, 'flat'/'rising'/'unknown', category)."""
+    if catg is None:
+        return np.nan, "unknown", None
+    S, catmap = catg
+    cat = catmap.get(code)
+    if cat is None:
+        return np.nan, "unknown", None
+    date = pd.Timestamp(date).normalize()
+    try:
+        s = S.loc[(str(term), cat, mode)]
+    except KeyError:
+        return np.nan, "unknown", cat
+    s = s[(s.index <= date) & (s.index >= date - pd.Timedelta(days=CAT_WINDOW))]
+    if date not in s.index or len(s) < 2:
+        return np.nan, "unknown", cat
+    s = s.asfreq("D").ffill()
+    daily = s.pct_change()
+    jumps = daily[daily > CAT_JUMP].index
+    start = max(s.index.min(), jumps.max()) if len(jumps) else s.index.min()
+    days = (date - start).days
+    if days < CAT_MIN_DAYS or not s.loc[start] > 0:
+        return np.nan, "unknown", cat          # a wave just landed: too soon to read the trend
+    g = (s.loc[date] / s.loc[start]) ** (7 / days) - 1
+    return g, ("flat" if g < CAT_FLAT else "rising"), cat
+
+
 def score_forecast(expected, final, capacity):
     """Score a forecast against the seats that existed when it was made. If seats were added
     later and filled, the forecast was right about the seats it knew of; the extra students
@@ -304,6 +368,13 @@ def load_error_obs(db_path: Path) -> pd.DataFrame:
           .drop_duplicates("_k").drop(columns=["_k", "_a"]))
     o["bucket"] = o.day.astype(int).map(days_bucket)
     o["fill"] = np.where(o.expected >= FULL_FILL * o.capacity_at_forecast, "projected full", "seats left")
+    # A forecast can only be scored against the seats of its day if those seats were logged.
+    # The Summer/Fall 2025 replays come from the old event log, which has no capacity; tested on
+    # terms left out of calibration, including them made Medium ranges catch the final ~40% of the
+    # time instead of ~80%.
+    o = o[o.capacity_at_forecast.notna()].copy()
+    if o.empty:
+        return o
     # (re)score every row against the seats that existed at the time of the forecast
     sc = [score_forecast(e, f, c) for e, f, c in zip(o.expected, o.final, o.capacity_at_forecast)]
     o["final_at_seats"] = [a for a, _, _ in sc]
@@ -312,18 +383,25 @@ def load_error_obs(db_path: Path) -> pd.DataFrame:
     o = o[o.abs_pct_error.notna()].copy()
     o["signed"] = o.final_at_seats / o.expected - 1
     o["series"] = o.term_srcdb + "|" + o.course + "|" + o["mode"]
+    catg = load_category_trend(db_path)
+    o["mom"] = [category_trend(catg, t, cr, m, dt)[1]
+                for t, cr, m, dt in zip(o.term_srcdb, o.course, o["mode"], o.data_as_of)]
     return o
 
 
 # Most specific first. Modality and whether the course is projected to fill matter most,
 # so they are kept longest; a thin stage borrows from its neighbour before anything is dropped.
-_CAL_LEVELS = [("season", "mode", "stage", "fill", "bucket"), ("season", "mode", "stage", "fill"),
-               ("mode", "stage", "fill", "bucket"), ("mode", "stage", "fill")]
-_CAL_BROAD = [("mode", "fill", "bucket"), ("mode", "fill"), ("mode",), ()]
+# Seasons are pooled: with the history so far, season-specific groups are too thin to use, and
+# splitting by season first made no difference in the leave-one-term-out test.
+# The CoreEd category trend, when switched on, is read within the stage: a flat category before
+# a wave just means the wave has not opened; after the waves it means demand is largely in.
+_CAL_LEVELS = ([("mode", "stage", "fill", "mom", "bucket"), ("mode", "stage", "fill", "mom")]
+               if CAT_IN_CONFIDENCE else []) + [("mode", "stage", "fill", "bucket"), ("mode", "stage", "fill")]
+_CAL_BROAD = ([("mode", "fill", "mom")] if CAT_IN_CONFIDENCE else []) + [("mode", "fill"), ("mode",), ()]
 _STAGE_NEIGHBOUR = {"settling": "firm"}   # settling lasts only 3 days after a wave, so history is thin
 
 
-def confidence_for(obs, season, mode, stage, d, full):
+def confidence_for(obs, season, mode, stage, d, full, mom="unknown"):
     """How wrong have past forecasts made in the same situation been? Uses the most
     specific group (season, modality, stage, projected full or not, lead time) with
     enough history. If the stage is thin it borrows the neighbouring stage, then widens
@@ -331,12 +409,14 @@ def confidence_for(obs, season, mode, stage, d, full):
     if obs is None or obs.empty:
         return None
     vals = dict(season=season, mode=mode, stage=stage, bucket=days_bucket(d),
-                fill="projected full" if full else "seats left")
+                fill="projected full" if full else "seats left", mom=mom)
     tries = [(lv, stage) for lv in _CAL_LEVELS]
     if stage in _STAGE_NEIGHBOUR:
         tries += [(lv, _STAGE_NEIGHBOUR[stage]) for lv in _CAL_LEVELS]
     tries += [(lv, stage) for lv in _CAL_BROAD]
     for lv, st_ in tries:
+        if "mom" in lv and (mom == "unknown" or "mom" not in obs.columns):
+            continue
         v = dict(vals, stage=st_)
         sel = obs
         for k in lv:
@@ -347,7 +427,8 @@ def confidence_for(obs, season, mode, stage, d, full):
             p80 = _wquantile(sel.abs_pct_error, w, 0.8)
             label = ("High" if p80 <= CONF_THRESHOLDS[0]
                      else "Medium" if p80 <= CONF_THRESHOLDS[1] else "Low")
-            cell = " · ".join(v[k] for k in lv) if lv else "all past forecasts"
+            cell = (" · ".join(("category " + v[k]) if k == "mom" else v[k] for k in lv)
+                    if lv else "all past forecasts")
             if st_ != stage:
                 cell += f" (borrowed for {stage})"
             return dict(p80=p80, label=label, n=sel.series.nunique(), terms=sel.term_srcdb.nunique(),
@@ -394,7 +475,7 @@ def _cap_sum(cap, day, cols, term, manual):
 # ---------------------------------------------------------------- projection
 
 def build_projection(E, term, classes_begin: Callable[[str], Optional[pd.Timestamp]],
-                     manual=None, cal=None, now_pt=None, obs=None):
+                     manual=None, cal=None, now_pt=None, obs=None, catg=None):
     manual = manual or {}
     cal = cal if cal is not None else pd.DataFrame(columns=["term_srcdb"])
     now_pt = now_pt or now_pacific()
@@ -505,9 +586,12 @@ def build_projection(E, term, classes_begin: Callable[[str], Optional[pd.Timesta
 
         # expected final enrolment cannot exceed seats; widen by past error in this situation
         expected = (min(proj, cap_now) if not (np.isnan(proj) or np.isnan(cap_now)) else proj)
+        cg, mom, catc = category_trend(catg, term, code, mode, as_of_ts.date())
+        cat_txt = ("" if catc is None else
+                   f"{CAT_NAMES.get(catc, catc)} " + ("wave just in" if np.isnan(cg) else f"{cg:+.1%}/wk ({mom})"))
         conf = (None if (d_now >= 0 or np.isnan(expected))
                 else confidence_for(obs, season, mode, stage_of(read), d_now,
-                                    (not np.isnan(cap_now)) and expected >= FULL_FILL * cap_now))
+                                    (not np.isnan(cap_now)) and expected >= FULL_FILL * cap_now, mom))
         if d_now >= 0:
             lik_lo = lik_hi = expected
             conf_txt, conf_cell = "final", ""
@@ -529,7 +613,7 @@ def build_projection(E, term, classes_begin: Callable[[str], Optional[pd.Timesta
             FillNow=fill_now, Projected=proj, Low=lo, High=hi, Capacity=cap_now,
             Gap=(proj - cap_now) if not (np.isnan(proj) or np.isnan(cap_now)) else np.nan,
             Expected=expected, LikelyLow=lik_lo, LikelyHigh=lik_hi,
-            Confidence=conf_txt, ConfidenceBasis=conf_cell,
+            Confidence=conf_txt, ConfidenceBasis=conf_cell, CategoryTrend=cat_txt,
             Status=status, Read=read,
             WaitingOn=("" if waiting is None else (waiting or "all in")),
             LastFinal=(f"{last_final[1]:.0f}/{last_final[2]:.0f} ({term_short(last_final[0])})"
@@ -606,6 +690,7 @@ def render_rebalancing_panel(db_path, classes_begin):
     manual = load_manual_capacity(db_path)
     cal = load_calendar(db_path)
     obs = load_error_obs(db_path)
+    catg = load_category_trend(db_path)
     terms = sorted(E[(E.src == "live") & (E.enrolled > 0)].term_srcdb.unique(), key=int, reverse=True)
     if not terms:
         st.info("No live registration data yet.")
@@ -617,7 +702,7 @@ def render_rebalancing_panel(db_path, classes_begin):
     with c2:
         show_small = st.checkbox(f"Include courses under {SMALL_COURSE_CAP} seats", value=False,
                                  key="rebal_small")
-    tbl, meta = build_projection(E, term, classes_begin, manual, cal, obs=obs)
+    tbl, meta = build_projection(E, term, classes_begin, manual, cal, obs=obs, catg=catg)
     if tbl.empty:
         st.info("No sections to project for this term.")
         return
@@ -646,8 +731,10 @@ def render_rebalancing_panel(db_path, classes_begin):
     show["Capacity"] = show.Capacity.map(lambda x: "" if pd.isna(x) else f"{x:.0f}")
     show["Gap"] = show.Gap.map(lambda x: "" if pd.isna(x) else f"{x:+.0f}")
     show = show.rename(columns={"WaitingOn": "Waiting on", "LastFinal": "Last same-season final",
-                                "Floor": "Ref sold out", "ConfidenceBasis": "Confidence based on"})
-    cols = ["Course", "Mode", "Now", "Fill now", "Likely final", "Confidence", "Capacity", "Projected",
+                                "Floor": "Ref sold out", "ConfidenceBasis": "Confidence based on",
+                                "CategoryTrend": "Category trend"})
+    cols = ["Course", "Mode", "Now", "Fill now", "Likely final", "Confidence", "Category trend",
+            "Capacity", "Projected",
             "Gap", "Status", "Read", "Waiting on", "Last same-season final", "Ref sold out", "Basis",
             "Confidence based on"]
     show = show[cols]
@@ -679,10 +766,10 @@ def render_rebalancing_panel(db_path, classes_begin):
         st.markdown(
             "- **Likely final** is the expected final enrolment (the projection, capped at the seats "
             "available) widened by how wrong past forecasts made in the same situation have been: same "
-            "season, modality, registration stage (provisional, settling, firm), whether the course is "
+            "modality, registration stage (provisional, settling, firm), whether the course is "
             "projected to fill, and lead time. The range runs from the 10th to the 90th percentile of "
-            "those past errors, so it can be lopsided. With only a few past terms it is a little "
-            "optimistic: tested on terms it was not calibrated on, about 3 in 4 finals landed inside it.\n"
+            "those past errors, so it can be lopsided. Tested on terms it was not calibrated on, about 4 in 5 "
+            "finals landed inside it.\n"
             "- **Confidence** labels the typical size of that error (80% of past forecasts fell within "
             "the ± shown): High within 10%, Medium within 25%, Low beyond. Each past forecast is scored "
             "against the seats that existed when it was made, so seats added later do not count as error, "
@@ -692,6 +779,15 @@ def render_rebalancing_panel(db_path, classes_begin):
             "and how many course-terms it rests on. The record (`data/forecast_errors.csv`) starts from a "
             "replay of the panel over past terms, and the nightly job adds every archived forecast once its "
             "term begins, so confidence recalibrates itself each term.\n"
+            f"- **Category trend** is the recent weekly growth of the CoreEd category the course counts "
+            "toward, same modality, SUS sections excluded (e.g. SIA on-campus). It is measured over the last "
+            f"{CAT_WINDOW} days but starting after the most recent wave-sized jump (a day above "
+            f"{CAT_JUMP:.0%}), so a wave that just landed does not read as ongoing growth. Below "
+            f"{CAT_FLAT:.0%} a week counts as flat. It feeds confidence, read within the registration stage: "
+            "a category that is flat after the waves are in has meant forecasts close to the final, while one "
+            "still rising has meant SUS finishing above the projection. It is shown for reading the "
+            "projection; it does not change the projection or the confidence yet, because with the history "
+            "so far it adds nothing beyond the registration stage. It will be re-tested as terms accumulate.\n"
             "- **Projected** = today's count x (reference term's final / its count at the same point), "
             "averaged over prior terms of the same season.\n"
             "- **Same point** is measured from the most recent registration wave both terms have on file "
